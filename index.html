@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Portrait Blur Remover (OpenCV.js / WASM)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; margin: 18px; background: #f6f8fb; color: #111; }
+    h1 { margin: 0 0 8px 0; font-size: 20px; }
+    .controls { display:flex; gap:12px; align-items:center; margin-bottom:12px; flex-wrap:wrap; }
+    label { font-size: 13px; }
+    input[type=file] { padding: 6px; }
+    .sliders { display:flex; gap:12px; align-items:center; }
+    .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:12px; }
+    .panel { background: #fff; border-radius: 8px; padding: 10px; box-shadow: 0 6px 18px rgba(20,30,50,0.06); }
+    canvas { max-width: 100%; height: auto; display:block; background:#ddd; border-radius:6px; }
+    .foot { margin-top:12px; font-size:13px; color:#444; }
+    button { padding:8px 12px; border-radius:6px; border: none; background:#0b63d6; color:white; cursor:pointer; }
+    button:disabled { background:#9bbaf0; cursor:default; }
+    .row { display:flex; gap:8px; align-items:center; }
+    .small { font-size:12px; color:#555; }
+  </style>
+</head>
+<body>
+  <h1>Portrait Blur Remover — detect blurred regions & selectively sharpen (OpenCV.js WASM)</h1>
+
+  <div class="controls">
+    <input id="imgfile" type="file" accept="image/*">
+    <div class="sliders">
+      <label>Blur threshold: <span id="thrLabel">0.25</span></label>
+      <input id="threshold" type="range" min="0.02" max="1.0" step="0.01" value="0.25">
+    </div>
+    <div class="row">
+      <label class="small">Feather radius</label>
+      <input id="feather" type="range" min="1" max="60" step="1" value="18">
+      <span id="featherVal" class="small">18</span>px
+    </div>
+    <button id="detectBtn" disabled>Detect blurred areas</button>
+    <button id="restoreBtn" disabled>Restore / Sharpen masked areas</button>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <div><strong>Original</strong></div>
+      <canvas id="origCanvas"></canvas>
+    </div>
+
+    <div class="panel">
+      <div><strong>Blur Mask (detected)</strong></div>
+      <canvas id="maskCanvas"></canvas>
+    </div>
+
+    <div class="panel">
+      <div><strong>Restored</strong></div>
+      <canvas id="outCanvas"></canvas>
+    </div>
+  </div>
+
+  <div class="foot">
+    <p><strong>How it works (short):</strong> We compute a per-pixel edge-strength map (Laplacian). Low edge strength indicates blur. We threshold to produce a mask, refine with morphology, feather the mask, then apply an unsharp-mask (selective sharpening) only where the mask indicates blur. This is a heuristic — it improves many portrait-mode images but cannot recover fine detail lost to heavy optical blur.</p>
+  </div>
+
+  <script async src="https://docs.opencv.org/4.x/opencv.js" onload="onOpenCvReady()" ></script>
+
+  <script>
+  // Globals
+  let srcMat = null;
+  let cvReady = false;
+
+  const imgfile = document.getElementById('imgfile');
+  const detectBtn = document.getElementById('detectBtn');
+  const restoreBtn = document.getElementById('restoreBtn');
+  const thresholdInput = document.getElementById('threshold');
+  const thrLabel = document.getElementById('thrLabel');
+  const featherInput = document.getElementById('feather');
+  const featherVal = document.getElementById('featherVal');
+
+  const origCanvas = document.getElementById('origCanvas');
+  const maskCanvas = document.getElementById('maskCanvas');
+  const outCanvas = document.getElementById('outCanvas');
+
+  function onOpenCvReady() {
+    // cv['onRuntimeInitialized'] may be needed in some builds; we set cvReady when available
+    if (typeof cv === 'undefined') {
+      alert('Failed to load OpenCV.js. Check console.');
+      return;
+    }
+    if (cv.getBuildInformation) {
+      console.log(cv.getBuildInformation());
+    }
+    cvReady = true;
+    // enable file input once OpenCV loaded
+    imgfile.disabled = false;
+  }
+
+  // Helpers to draw image to canvas while preserving size
+  function fitCanvasToImage(canvas, imgWidth, imgHeight) {
+    const maxWidth = Math.min(window.innerWidth - 60, 1200);
+    const ratio = Math.min(1, maxWidth / imgWidth);
+    canvas.width = Math.round(imgWidth * ratio);
+    canvas.height = Math.round(imgHeight * ratio);
+  }
+
+  imgfile.addEventListener('change', (ev) => {
+    if (!cvReady) { alert('OpenCV not ready yet.'); return; }
+    const f = ev.target.files[0];
+    if (!f) return;
+    const url = URL.createObjectURL(f);
+    const img = new Image();
+    img.onload = () => {
+      // draw on origCanvas
+      fitCanvasToImage(origCanvas, img.width, img.height);
+      const ctx = origCanvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, origCanvas.width, origCanvas.height);
+
+      // Create cv.Mat scaled to display size for processing
+      if (srcMat) srcMat.delete();
+      srcMat = cv.imread(origCanvas);
+      // enable detection
+      detectBtn.disabled = false;
+      restoreBtn.disabled = true;
+      // clear outputs
+      maskCanvas.width = srcMat.cols; maskCanvas.height = srcMat.rows;
+      outCanvas.width = srcMat.cols; outCanvas.height = srcMat.rows;
+      // keep canvases scaled visually to same width as original
+      fitCanvasToImage(maskCanvas, srcMat.cols, srcMat.rows);
+      fitCanvasToImage(outCanvas, srcMat.cols, srcMat.rows);
+      URL.revokeObjectURL(url);
+    };
+    img.onerror = () => { alert('Could not load image'); URL.revokeObjectURL(url); };
+    img.src = url;
+  });
+
+  thresholdInput.addEventListener('input', () => { thrLabel.textContent = thresholdInput.value; });
+  featherInput.addEventListener('input', () => { featherVal.textContent = featherInput.value; });
+
+  detectBtn.addEventListener('click', () => {
+    if (!srcMat) return;
+    try {
+      const mask = detectBlurMask(srcMat, parseFloat(thresholdInput.value));
+      // show mask (visualize)
+      cv.imshow(maskCanvas, mask);
+      mask.delete();
+      restoreBtn.disabled = false;
+    } catch (err) {
+      console.error(err); alert('Error during detection: ' + err);
+    }
+  });
+
+  restoreBtn.addEventListener('click', () => {
+    if (!srcMat) return;
+    try {
+      const maskRaw = detectBlurMask(srcMat, parseFloat(thresholdInput.value));
+      // feather mask
+      const featherRadius = parseInt(featherInput.value, 10);
+      const maskFeathered = featherMask(maskRaw, featherRadius);
+
+      // apply selective sharpening using the feathered mask
+      const restored = selectiveSharpen(srcMat, maskFeathered);
+
+      // show outputs
+      cv.imshow(maskCanvas, maskFeathered);
+      cv.imshow(outCanvas, restored);
+
+      // cleanup
+      maskRaw.delete();
+      maskFeathered.delete();
+      restored.delete();
+
+    } catch (err) {
+      console.error(err); alert('Error during restore: ' + err);
+    }
+  });
+
+  // ---- image processing functions ----
+
+  // Returns a single-channel CV_8UC1 mask: white where blurred, black where sharp
+  function detectBlurMask(src, threshold = 0.25) {
+    // src: CV_8UC3
+    const gray = new cv.Mat();
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY, 0);
+
+    // Compute Laplacian (edge strength). Use CV_64F for precision then absolute.
+    const lap = new cv.Mat();
+    cv.Laplacian(gray, lap, cv.CV_64F, 3, 1, 0, cv.BORDER_DEFAULT);
+
+    // convert to absolute 8-bit map of edge strength
+    const absLap = new cv.Mat();
+    cv.convertScaleAbs(lap, absLap);
+
+    // Normalize to 0..1 float image
+    const lapFloat = new cv.Mat();
+    absLap.convertTo(lapFloat, cv.CV_32F, 1.0 / 255.0);
+
+    // Invert edge strength -> blur score (higher => more blurred)
+    const ones = new cv.Mat(lapFloat.rows, lapFloat.cols, lapFloat.type(), new cv.Scalar(1.0));
+    const blurScore = new cv.Mat();
+    cv.subtract(ones, lapFloat, blurScore);
+
+    // Threshold to get binary mask of "blurred" regions.
+    const maskFloat = new cv.Mat();
+    cv.threshold(blurScore, maskFloat, threshold, 1.0, cv.THRESH_BINARY);
+
+    // Convert to 8-bit and apply morphological cleanup
+    const mask = new cv.Mat();
+    maskFloat.convertTo(mask, cv.CV_8U, 255.0);
+
+    // Morphological open/close to remove speckles and fill holes
+    const ksize = Math.max(3, Math.round(Math.min(src.cols, src.rows) / 200)); // adaptive kernel
+    const M = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(ksize, ksize));
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, M);
+    cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, M);
+
+    // Optional: smooth edges a bit with a small blur to avoid jagged mask
+    const maskBlur = new cv.Mat();
+    const k = 3;
+    cv.GaussianBlur(mask, maskBlur, new cv.Size(k,k), 0);
+
+    // Convert to single-channel CV_8U mask (0..255)
+    const finalMask = new cv.Mat();
+    maskBlur.copyTo(finalMask);
+
+    // cleanup mats
+    gray.delete(); lap.delete(); absLap.delete(); lapFloat.delete();
+    ones.delete(); blurScore.delete(); maskFloat.delete();
+    mask.delete(); M.delete(); maskBlur.delete();
+
+    return finalMask;
+  }
+
+  // Feather the binary mask by applying a Gaussian blur to create smooth alpha mask (0..255)
+  function featherMask(mask8u, radius = 15) {
+    // mask8u: CV_8U single channel (0..255)
+    const feathered = new cv.Mat();
+    const k = Math.max(1, Math.round(radius));
+    // If radius small, use small kernel; ensure odd size
+    const ksize = (k % 2 === 1) ? k : k+1;
+    cv.GaussianBlur(mask8u, feathered, new cv.Size(ksize, ksize), 0);
+    return feathered;
+  }
+
+  // Apply unsharp mask (sharpen) only where mask indicates blur.
+  // mask is CV_8U 0..255 (feathered)
+  function selectiveSharpen(src, featheredMask) {
+    // Create sharpened version using unsharp mask
+    const blurred = new cv.Mat();
+    // Choose a moderate blur kernel size relative to image
+    const diag = Math.sqrt(src.cols*src.cols + src.rows*src.rows);
+    const blurK = Math.max(3, Math.round(Math.min(src.cols, src.rows) / 100) | 1); // odd
+    cv.GaussianBlur(src, blurred, new cv.Size(blurK, blurK), 0);
+
+    // sharpen = src * (1 + amount) - blurred * amount
+    const amount = 1.0; // 0.5..1.5 typical
+    const sharpened = new cv.Mat();
+    // cv.addWeighted(src, 1+amount, blurred, -amount, 0, sharpened);
+    // But addWeighted expects same type and scales; do via convertTo if needed
+    cv.addWeighted(src, 1 + amount, blurred, -amount, 0, sharpened);
+
+    // Now combine: result = src * (1 - alpha) + sharpened * alpha, where alpha = mask/255
+    const maskFloat = new cv.Mat();
+    featheredMask.convertTo(maskFloat, cv.CV_32F, 1.0/255.0);
+
+    // prepare float mats
+    const src32 = new cv.Mat(); src.convertTo(src32, cv.CV_32F);
+    const sharp32 = new cv.Mat(); sharpened.convertTo(sharp32, cv.CV_32F);
+
+    // Multiply channels by alpha and (1-alpha)
+    const alpha = new cv.Mat();
+    cv.cvtColor(maskFloat, alpha, cv.COLOR_GRAY2RGBA); // create 4-channel alpha to match RGBA src (OpenCV uses RGBA)
+    // alpha currently CV_32F with 4 channels, but cv.multiply wants same types/shapes
+    // Construct blended = src32*(1-alpha) + sharp32*(alpha)
+    const oneMat = new cv.Mat(alpha.rows, alpha.cols, alpha.type(), new cv.Scalar(1,1,1,1));
+    const invAlpha = new cv.Mat();
+    cv.subtract(oneMat, alpha, invAlpha);
+
+    const part1 = new cv.Mat();
+    const part2 = new cv.Mat();
+    cv.multiply(src32, invAlpha, part1);
+    cv.multiply(sharp32, alpha, part2);
+
+    const blended32 = new cv.Mat();
+    cv.add(part1, part2, blended32);
+
+    // convert back to 8-bit
+    const blended = new cv.Mat();
+    blended32.convertTo(blended, cv.CV_8U);
+
+    // cleanup
+    blurred.delete(); sharpened.delete(); maskFloat.delete();
+    src32.delete(); sharp32.delete(); alpha.delete(); oneMat.delete();
+    invAlpha.delete(); part1.delete(); part2.delete(); blended32.delete();
+
+    return blended;
+  }
+
+  // cleanup on page unload
+  window.addEventListener('unload', () => {
+    if (srcMat) { srcMat.delete(); srcMat = null; }
+  });
+  </script>
+</body>
+</html>
